@@ -802,11 +802,35 @@ void CTaskBarDlg::CalculateWindowSize()
         }
     }
 
-    int item_count = static_cast<int>(m_item_widths.size());
-
     auto last_window_width{ m_window_width };
     auto last_window_height{ m_window_height };
 
+    // Note: 任务栏空间不足时自动裁减显示项目的决策见 .agents/notes/implemented/feature/2026-12-05-win11-taskbar-auto-trim-items.md
+    std::vector<int> prefix_widths;
+    LayoutItems(horizontal_arrange, &prefix_widths);
+    int max_width{ GetMaxWindowWidth() };
+    if (max_width != INT_MAX)
+    {
+        TrimItemsToMaxWidth(prefix_widths, max_width);
+        if (m_auto_trim_count > 0)
+            LayoutItems(horizontal_arrange, nullptr);     //裁减后重新排列，使各项目的矩形区域与裁减后的项目一致
+    }
+    else
+    {
+        m_auto_trim_count = 0;
+    }
+
+    // 如果窗口尺寸发生变化，则重新调整任务栏窗口位置
+    if (last_window_width != m_window_width || last_window_height != m_window_height) {
+        WidthChanged();
+    }
+
+    m_rect.right = m_rect.left + m_window_width;
+    m_rect.bottom = m_rect.top + m_window_height;
+}
+
+void CTaskBarDlg::LayoutItems(bool horizontal_arrange, std::vector<int>* prefix_widths)
+{
     //计算窗口总宽度/高度和矩形区域
     if (IsTasksbarOnTopOrBottom())  //任务栏在桌面的顶部或底部时
     {
@@ -816,8 +840,9 @@ void CTaskBarDlg::CalculateWindowSize()
             m_window_height = TASKBAR_WND_HEIGHT * 2 / 3;
 
         m_window_width = 0;
-        if (theApp.m_taskbar_data.horizontal_arrange)   //水平排列时
+        if (horizontal_arrange)   //水平排列时
         {
+            int item_count = static_cast<int>(m_item_widths.size());
             CRect item_rect{};
             int index = 0;
             for (auto iter = m_item_widths.begin(); iter != m_item_widths.end(); ++iter)
@@ -828,6 +853,8 @@ void CTaskBarDlg::CalculateWindowSize()
                 item_rect.right = item_rect.left + iter->item_width.TotalWidth();
                 item_rect.bottom = item_rect.top + m_window_height;
                 m_item_rects[*iter] = item_rect;
+                if (prefix_widths != nullptr)     //只保留前index+1个项目时的宽度（含每个标签间的空隙）
+                    prefix_widths->push_back(m_window_width + DPI(theApp.m_taskbar_data.item_space) * (index + 1));
                 index++;
             }
             m_window_width += DPI(theApp.m_taskbar_data.item_space) * item_count;   //加上每个标签间的空隙
@@ -899,6 +926,11 @@ void CTaskBarDlg::CalculateWindowSize()
                         has_first_item = false;
                     }
                 }
+                if (prefix_widths != nullptr)
+                {
+                    //只保留到当前项目为止时的宽度；未配对的单行项目会单独成列并占两行，宽度为MaxWidth()
+                    prefix_widths->push_back(has_first_item ? current_x + max_width0 + item_space : current_x);
+                }
             }
 
             // 循环结束后，如果还有未配对的单行项目（例如项目总数为奇数，且最后一个不是独占双行），它单独成列，应该占两行
@@ -942,15 +974,31 @@ void CTaskBarDlg::CalculateWindowSize()
             m_window_height += DPI(theApp.m_taskbar_data.item_space);
         }
     }
+}
 
-    // 如果窗口尺寸发生变化，则重新调整任务栏窗口位置
-    if (last_window_width != m_window_width || last_window_height != m_window_height) {
-        WidthChanged();
+void CTaskBarDlg::TrimItemsToMaxWidth(const std::vector<int>& prefix_widths, int max_width)
+{
+    size_t total{ prefix_widths.size() };
+    if (total == 0)
+    {
+        m_auto_trim_count = 0;
+        return;
     }
-
-    m_rect.right = m_rect.left + m_window_width;
-    m_rect.bottom = m_rect.top + m_window_height;
-
+    //当前保留的项目数量（至少保留一项）
+    size_t keep{ (m_auto_trim_count < total) ? total - m_auto_trim_count : 1 };
+    //当前保留的项目放不下时继续裁减
+    while (keep > 1 && prefix_widths[keep - 1] > max_width)
+        keep--;
+    //恢复被裁减的项目时要求留有余量，避免数值宽度随流量波动导致项目频繁显隐
+    while (keep < total && prefix_widths[keep] <= max_width - TASKBAR_AUTO_TRIM_RESTORE_MARGIN)
+        keep++;
+    m_auto_trim_count = total - keep;
+    if (m_auto_trim_count > 0)
+    {
+        for (size_t i{ keep }; i < total; i++)
+            m_item_rects.erase(m_item_widths[i]);
+        m_item_widths.resize(keep);
+    }
 }
 
 void CTaskBarDlg::SetToolTipsTopMost()

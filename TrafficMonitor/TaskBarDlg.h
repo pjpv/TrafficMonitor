@@ -12,6 +12,7 @@
 
 // CTaskBarDlg 对话框
 #define TASKBAR_WND_HEIGHT DPI(32)				//任务栏窗口的高度
+#define TASKBAR_AUTO_TRIM_RESTORE_MARGIN DPI(6)	//自动裁减显示项目后，恢复被裁减的项目时要求额外留出的宽度
 #define WM_TASKBAR_MENU_POPED_UP (WM_USER + 1004)		//定义任务栏窗口右键菜单弹出时发出的消息
 //#define TASKBAR_GRAPH_MAX_LEN 600						//历史数据存储最大长度
 #define TASKBAR_GRAPH_STEP 5							//几秒钟画一条线
@@ -86,6 +87,8 @@ protected:
     virtual void ResetTaskbarPos() = 0;
     virtual void CheckTaskbarOnTopOrBottom() = 0;		//检查任务栏是否在屏幕的顶部或底部，并将结果保存在m_taskbar_on_top_or_bottom中
     virtual HWND GetParentHwnd() = 0;
+    //返回任务栏窗口允许的最大宽度，超过时从“项目顺序”的尾部裁减显示项目以缩小窗口；不限制宽度时返回INT_MAX
+    virtual int GetMaxWindowWidth() { return INT_MAX; }
 
     virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
 
@@ -149,6 +152,7 @@ protected:
     bool m_menu_popuped{ false };               //指示当前是否有菜单处于弹出状态
     bool m_is_secondary_display{ false };       //是否显示在副显示器中
     bool m_is_width_changed{ false };
+    size_t m_auto_trim_count{};       //因任务栏空间不足而被自动裁减的显示项目数（从“项目顺序”的尾部裁减）
 
     UINT m_taskbar_dpi{};//TaskBarDlg自身专用dpi
 
@@ -191,7 +195,14 @@ public:
     void SetTextFont();
     void ApplySettings();
     void CalculateWindowSize();		//计算窗口每部分的大小，及各个部分的宽度。窗口大小保存到m_window_width和m_window_height中，各部分宽度保存到m_item_widths中，各部分的矩形区域保存到m_item_rects中
+private:
+    //根据m_item_widths排列任务栏窗口的显示项目，计算m_window_width、m_window_height和m_item_rects
+    //prefix_widths：如果不为空，则依次记录只保留前k+1个显示项目时的窗口宽度
+    void LayoutItems(bool horizontal_arrange, std::vector<int>* prefix_widths);
+    //根据任务栏窗口允许的最大宽度决定保留的显示项目数量，被裁减的项目从m_item_widths的尾部移除
+    void TrimItemsToMaxWidth(const std::vector<int>& prefix_widths, int max_width);
 
+public:
     void SetToolTipsTopMost();			//设置鼠标提示置顶
     void UpdateToolTips();
 

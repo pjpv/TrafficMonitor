@@ -1,6 +1,98 @@
 ﻿#include "stdafx.h"
 #include "Win11TaskbarDlg.h"
 #include "WindowsSettingHelper.h"
+#include <chrono>
+#include <wrl/client.h>
+#include <uiautomation.h>
+
+#pragma comment(lib, "uiautomationcore.lib")
+
+namespace
+{
+    using Microsoft::WRL::ComPtr;
+
+    //创建“类名等于class_name”的查找条件
+    ComPtr<IUIAutomationCondition> CreateClassCondition(IUIAutomation* automation, LPCWSTR class_name)
+    {
+        ComPtr<IUIAutomationCondition> condition;
+        COleVariant class_name_variant(class_name);
+        if (FAILED(automation->CreatePropertyCondition(UIA_ClassNamePropertyId, class_name_variant, condition.GetAddressOf())))
+            condition.Reset();
+        return condition;
+    }
+
+    //在parent的直接子元素中查找类名为class_name的第一个元素
+    ComPtr<IUIAutomationElement> FindChildByClassName(IUIAutomation* automation, IUIAutomationElement* parent, LPCWSTR class_name)
+    {
+        ComPtr<IUIAutomationElement> element;
+        ComPtr<IUIAutomationCondition> condition{ CreateClassCondition(automation, class_name) };
+        if (condition != nullptr)
+        {
+            if (FAILED(parent->FindFirst(TreeScope_Children, condition.Get(), element.GetAddressOf())))
+                element.Reset();
+        }
+        return element;
+    }
+
+    //返回任务栏按钮区域右边缘的屏幕坐标，没有找到任何任务栏按钮时返回-1
+    int QueryTaskbarButtonsRight(IUIAutomation* automation, HWND hTaskbar)
+    {
+        ComPtr<IUIAutomationElement> taskbar_element;
+        if (FAILED(automation->ElementFromHandle(hTaskbar, taskbar_element.GetAddressOf())) || taskbar_element == nullptr)
+            return -1;
+
+        //Windows11任务栏的UI Automation树：Shell_TrayWnd → Windows.UI.Input.InputSite.WindowClass → Taskbar.TaskbarFrameAutomationPeer → 任务栏按钮
+        //找不到TaskbarFrame时改为在整个任务栏的子树中查找
+        ComPtr<IUIAutomationElement> input_site{ FindChildByClassName(automation, taskbar_element.Get(), L"Windows.UI.Input.InputSite.WindowClass") };
+        ComPtr<IUIAutomationElement> taskbar_frame;
+        if (input_site != nullptr)
+            taskbar_frame = FindChildByClassName(automation, input_site.Get(), L"Taskbar.TaskbarFrameAutomationPeer");
+        IUIAutomationElement* search_root{ (taskbar_frame != nullptr) ? taskbar_frame.Get() : taskbar_element.Get() };
+        TreeScope scope{ (taskbar_frame != nullptr) ? TreeScope_Children : TreeScope_Descendants };
+
+        int buttons_right{ -1 };
+        ComPtr<IUIAutomationCondition> condition{ CreateClassCondition(automation, L"Taskbar.TaskListButtonAutomationPeer") };
+        ComPtr<IUIAutomationCacheRequest> cache_request;
+        ComPtr<IUIAutomationElementArray> buttons;
+        if (condition != nullptr && SUCCEEDED(automation->CreateCacheRequest(cache_request.GetAddressOf())) && cache_request != nullptr)
+        {
+            //只缓存位置信息，减少跨进程访问
+            cache_request->AddProperty(UIA_BoundingRectanglePropertyId);
+            cache_request->put_AutomationElementMode(AutomationElementMode_None);
+            if (SUCCEEDED(search_root->FindAllBuildCache(scope, condition.Get(), cache_request.Get(), buttons.GetAddressOf())) && buttons != nullptr)
+            {
+                int count{};
+                buttons->get_Length(&count);
+                for (int i{}; i < count; i++)
+                {
+                    ComPtr<IUIAutomationElement> button;
+                    RECT rect{};
+                    if (SUCCEEDED(buttons->GetElement(i, button.GetAddressOf())) && button != nullptr
+                        && SUCCEEDED(button->get_CachedBoundingRectangle(&rect)))
+                    {
+                        buttons_right = max(buttons_right, static_cast<int>(rect.right));
+                    }
+                }
+            }
+        }
+        return buttons_right;
+    }
+}
+
+CWin11TaskbarDlg::CWin11TaskbarDlg()
+{
+}
+
+CWin11TaskbarDlg::~CWin11TaskbarDlg()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_taskbar_buttons_query_mutex);
+        m_stop_taskbar_buttons_query = true;
+    }
+    m_taskbar_buttons_query_cv.notify_all();
+    if (m_taskbar_buttons_query_thread.joinable())
+        m_taskbar_buttons_query_thread.join();     //UI Automation的连接超时保证线程不会长时间阻塞
+}
 
 void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
 {
@@ -15,9 +107,9 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     {
         m_last_notify_width = m_rcNotify.Width();
         m_last_start_pos = m_rcStart.left;
-        //任务窗口显示在右侧时，或者Windows11下任务栏左对齐时
+        //任务窗口显示在任务栏按钮和通知区域之间时
         //（Windows11下，如果任务栏设置为左对齐，即使在“任务栏窗口设置”中设置了任务窗口显示在左边，窗口仍然显示在右边）
-        if (!theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign())
+        if (IsTaskbarWndOnRightSide())
         {
             ////靠近任务栏图标的情况
             //if (theApp.m_taskbar_data.tbar_wnd_snap && IsTaskbarCloseToIconEnable(theApp.m_taskbar_data.tbar_wnd_on_left))
@@ -28,22 +120,7 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
             //else
             //{
             //通知区窗口的水平位置
-            int notify_x_pos = m_rcNotify.left;
-            //没有获取到通知区位置的情况
-            if (notify_x_pos == 0)
-            {
-                //Win11副屏没有通知区窗口，这里使用固定的值（88像素的系统时间区域）
-                if (m_is_secondary_display)
-                    notify_x_pos = m_rcTaskbar.Width() - DPI(88);
-                //如果不是副屏，但是仍然没有获取到通知区域的位置，使用配置文件中taskbar_right_space_win11指定的值
-                else
-                    notify_x_pos = m_rcTaskbar.Width() - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
-            }
-            //如果显示了小组件，并且任务栏靠左显示，则留出小组件的位置
-            if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
-                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2 - DPI(theApp.m_taskbar_data.taskbar_left_space_win11));
-            else
-                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2);
+            m_rect.MoveToX(GetTaskbarWndRightEdgeX() - m_rect.Width());
             //}
         }
         //任务栏窗口显示在左侧时
@@ -91,6 +168,7 @@ void CWin11TaskbarDlg::InitTaskbarWnd()
     m_hNotify = ::FindWindowEx(m_hTaskbar, 0, L"TrayNotifyWnd", NULL);
     m_hStart = ::FindWindowEx(m_hTaskbar, nullptr, L"Start", NULL);
     ::GetWindowRect(m_hNotify, m_rcNotify);
+    StartTaskbarButtonsQueryThread();
 }
 
 void CWin11TaskbarDlg::ResetTaskbarPos()
@@ -105,4 +183,89 @@ HWND CWin11TaskbarDlg::GetParentHwnd()
 void CWin11TaskbarDlg::CheckTaskbarOnTopOrBottom()
 {
     m_taskbar_on_top_or_bottom = true;
+}
+
+bool CWin11TaskbarDlg::IsTaskbarWndOnRightSide()
+{
+    //Windows11下，如果任务栏设置为左对齐，即使在“任务栏窗口设置”中设置了任务窗口显示在左边，窗口仍然显示在右边
+    return !theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign();
+}
+
+int CWin11TaskbarDlg::GetNotifyAreaPosX()
+{
+    //通知区窗口的水平位置
+    int notify_x_pos = m_rcNotify.left;
+    //没有获取到通知区位置的情况
+    if (notify_x_pos == 0)
+    {
+        //Win11副屏没有通知区窗口，这里使用固定的值（88像素的系统时间区域）
+        if (m_is_secondary_display)
+            notify_x_pos = m_rcTaskbar.Width() - DPI(88);
+        //如果不是副屏，但是仍然没有获取到通知区域的位置，使用配置文件中taskbar_right_space_win11指定的值
+        else
+            notify_x_pos = m_rcTaskbar.Width() - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
+    }
+    return notify_x_pos;
+}
+
+int CWin11TaskbarDlg::GetTaskbarWndRightEdgeX()
+{
+    int right_edge{ GetNotifyAreaPosX() + 2 };
+    //如果显示了小组件，并且任务栏靠左显示，则留出小组件的位置
+    if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
+        right_edge -= DPI(theApp.m_taskbar_data.taskbar_left_space_win11);
+    return right_edge;
+}
+
+int CWin11TaskbarDlg::GetMaxWindowWidth()
+{
+    if (!m_taskbar_on_top_or_bottom || !IsTaskbarWndOnRightSide())
+        return INT_MAX;
+    int buttons_right{ m_taskbar_buttons_right.load() };
+    if (buttons_right < 0)
+        return INT_MAX;     //尚未获取到任务栏按钮区域时不限制宽度
+    //窗口右侧紧贴任务栏窗口的右边缘（见AdjustTaskbarWndPos），左侧与任务栏按钮保留2像素的间隔
+    return GetTaskbarWndRightEdgeX() - (buttons_right - m_rcTaskbar.left) - DPI(2);
+}
+
+void CWin11TaskbarDlg::StartTaskbarButtonsQueryThread()
+{
+    if (m_taskbar_buttons_query_thread.joinable())
+        return;
+    m_taskbar_buttons_query_thread = std::thread(&CWin11TaskbarDlg::TaskbarButtonsQueryThread, this);
+}
+
+bool CWin11TaskbarDlg::IsTaskbarButtonsQueryStopped()
+{
+    std::lock_guard<std::mutex> lock(m_taskbar_buttons_query_mutex);
+    return m_stop_taskbar_buttons_query;
+}
+
+void CWin11TaskbarDlg::TaskbarButtonsQueryThread()
+{
+    //此线程自行初始化COM（UI线程未初始化COM），不依赖UI线程
+    if (FAILED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+        return;
+    ComPtr<IUIAutomation> automation;
+    if (SUCCEEDED(::CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation.GetAddressOf()))))
+    {
+        //设置超时时间，避免Explorer无响应时线程长时间阻塞
+        ComPtr<IUIAutomation2> automation2;
+        if (SUCCEEDED(automation.As(&automation2)))
+        {
+            automation2->put_ConnectionTimeout(500);
+            automation2->put_TransactionTimeout(1000);
+        }
+        while (!IsTaskbarButtonsQueryStopped())
+        {
+            //查询失败时保留上一次的结果，避免任务栏窗口因瞬时失败而恢复全部项目
+            int buttons_right{ QueryTaskbarButtonsRight(automation.Get(), m_hTaskbar) };
+            if (buttons_right >= 0)
+                m_taskbar_buttons_right.store(buttons_right);
+            std::unique_lock<std::mutex> lock(m_taskbar_buttons_query_mutex);
+            m_taskbar_buttons_query_cv.wait_for(lock, std::chrono::seconds(1), [this]() { return m_stop_taskbar_buttons_query; });
+        }
+        automation.Reset();     //必须在CoUninitialize之前释放COM对象
+    }
+    ::CoUninitialize();
 }
